@@ -1568,6 +1568,13 @@ static int libbpfPrint(enum libbpf_print_level lvl, const char *const formatStr,
     return 0;
 }
 
+// Legacy kernel support (e.g. 32-bit 3.4 kernels with backported eBPF): the device
+// opts in by setting ro.bpf.kver_override. Unsupported-kernel checks become warnings,
+// and a failed load lets the system boot without eBPF instead of rebooting it.
+static bool legacyKernelOptIn() {
+    return !GetProperty("ro.bpf.kver_override", "").empty();
+}
+
 static int doLoad(char** argv, char * const envp[]) {
     if (!isAtLeastS) {
         ALOGE("Impossible - not reachable on Android <S.");
@@ -1646,7 +1653,8 @@ static int doLoad(char** argv, char * const envp[]) {
 
     if (isKernel32Bit() && isAtLeast25Q2) {
         ALOGE("Android 25Q2 requires 64 bit kernel.");
-        return 9;
+        if (!legacyKernelOptIn()) return 9;
+        ALOGW("ro.bpf.kver_override set: continuing on a 32 bit legacy kernel.");
     }
 
     // 6.6 is highest version supported by Android V, so this is effectively W+ (sdk=36+)
@@ -1876,7 +1884,7 @@ static int doLoad(char** argv, char * const envp[]) {
         ALOGE("If this triggers randomly, you might be hitting some memory allocation "
               "problems or startup script race.");
         ALOGE("--- DO NOT EXPECT SYSTEM TO BOOT SUCCESSFULLY ---");
-        sleep(20);
+        if (!legacyKernelOptIn()) sleep(20);
         return 38;
     }
 
@@ -1915,6 +1923,14 @@ static int doLoad(char** argv, char * const envp[]) {
 
     // leave a flag that we're done
     if (!createDir("/sys/fs/bpf/netd_shared/mainline_done")) return 43;
+
+    if (legacyKernelOptIn()) {
+        // The platform bpfloader's own kernel checks would fail again; its programs
+        // (time in state, gpu mem, ...) are optional. Finalize like 'netbpfload done'.
+        if (!SetProperty("bpf.progs_loaded", "1")) return 45;
+        ALOGI("legacy kernel: mainline programs loaded, skipping platform bpfloader.");
+        return 0;
+    }
 
     // platform bpfloader will only succeed when run as root
     if (!runningAsRoot) {
@@ -1964,5 +1980,12 @@ int main(int argc, char** argv, char * const envp[]) {
         return 0;
     }
 
-    return android::bpf::doLoad(argv, envp);
+    const int ret = android::bpf::doLoad(argv, envp);
+    if (ret && android::bpf::legacyKernelOptIn()) {
+        ALOGE("legacy kernel: eBPF setup failed (%d), continuing without eBPF.", ret);
+        android::bpf::createDir("/sys/fs/bpf/netd_shared/mainline_done");
+        if (!SetProperty("bpf.progs_loaded", "1")) return 125;
+        return 0;
+    }
+    return ret;
 }
