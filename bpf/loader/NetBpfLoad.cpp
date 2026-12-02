@@ -1031,6 +1031,8 @@ static int pinProg(const borrowed_fd& fd, const struct bpf_prog_def& progDef) {
     return 0;
 }
 
+static bool legacyKernelOptIn();
+
 static int validateProg(const borrowed_fd& fd, const char* const progPinLoc) {
     if (!isAtLeastKernelVersion(4, 14)) {
         return 0;
@@ -1058,6 +1060,13 @@ static int validateProg(const borrowed_fd& fd, const char* const progPinLoc) {
     ALOGI("prog %s id %d len jit:%d xlat:%d", progPinLoc, progId, jitLen, xlatLen);
 
     if (!jitLen && api_level_full >= BPFLOADER_MAINLINE_25Q2_VERSION) {
+        if (legacyKernelOptIn()) {
+            // 32-bit legacy kernels: the ARM JIT cannot compile every program.
+            // The interpreter runs them correctly, only slower.
+            ALOGW("Kernel eBPF JIT failure for %s, using the interpreter (legacy kernel)",
+                  progPinLoc);
+            return 0;
+        }
         ALOGE("Kernel eBPF JIT failure for %s", progPinLoc);
         return -ENOTSUP;
     }
