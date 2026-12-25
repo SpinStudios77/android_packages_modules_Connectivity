@@ -150,6 +150,14 @@ struct ElfObject {
     const char * path;
     ifstream file;
 
+    // Tables of the file, read when they are needed for the first time. Nearly everything below
+    // looks something up in them, some of it once per symbol: reading them from the file each
+    // time took more than a second of every boot on slow devices.
+    vector<Elf64_Shdr> mSectionHeaders;
+    vector<char> mSectionHeaderStrtab;
+    vector<Elf64_Sym> mSymTab;
+    vector<Elf64_Sym> mSortedSymTab;
+
     ElfObject(const char* elfPath) : path(elfPath), file(path, ios::in | ios::binary) {
         if (!file.is_open()) abort();
     }
@@ -165,6 +173,11 @@ struct ElfObject {
 
     // Reads all section header tables into an Shdr array
     int readSectionHeadersAll(vector<Elf64_Shdr>& shTable) {
+        if (!mSectionHeaders.empty()) {
+            shTable = mSectionHeaders;
+            return 0;
+        }
+
         Elf64_Ehdr eh;
         int ret = 0;
 
@@ -179,6 +192,7 @@ struct ElfObject {
 
         if (!file.read((char*)shTable.data(), (eh.e_shnum * eh.e_shentsize))) return -ENOMEM;
 
+        mSectionHeaders = shTable;
         return 0;
     }
 
@@ -199,27 +213,32 @@ struct ElfObject {
 
     // Read whole section header string table
     int readSectionHeaderStrtab(vector<char>& strtab) {
+        int ret = loadSectionHeaderStrtab();
+        if (ret) return ret;
+
+        strtab = mSectionHeaderStrtab;
+        return 0;
+    }
+
+    // Reads the section header string table into mSectionHeaderStrtab, unless it is there already
+    int loadSectionHeaderStrtab() {
+        if (!mSectionHeaderStrtab.empty()) return 0;
+
         Elf64_Ehdr eh;
         int ret = readElfHeader(&eh);
         if (ret) return ret;
 
-        ret = readSectionByIdx(eh.e_shstrndx, strtab);
-        if (ret) return ret;
-
-        return 0;
+        return readSectionByIdx(eh.e_shstrndx, mSectionHeaderStrtab);
     }
 
     // Get name from offset in strtab
     int getSymName(int nameOff, string& name) {
-        int ret;
-        vector<char> secStrTab;
-
-        ret = readSectionHeaderStrtab(secStrTab);
+        int ret = loadSectionHeaderStrtab();
         if (ret) return ret;
 
-        if (nameOff >= (int)secStrTab.size()) return -1;
+        if (nameOff >= (int)mSectionHeaderStrtab.size()) return -1;
 
-        name = string((char*)secStrTab.data() + nameOff);
+        name = string(mSectionHeaderStrtab.data() + nameOff);
         return 0;
     }
 
@@ -281,6 +300,12 @@ struct ElfObject {
     }
 
     int readSymTab(int sort, vector<Elf64_Sym>& data) {
+        vector<Elf64_Sym>& known = sort ? mSortedSymTab : mSymTab;
+        if (!known.empty()) {
+            data = known;
+            return 0;
+        }
+
         int ret, numElems;
         Elf64_Sym* buf;
         vector<char> secData;
@@ -293,6 +318,7 @@ struct ElfObject {
         data.assign(buf, buf + numElems);
 
         if (sort) std::sort(data.begin(), data.end(), symCompare);
+        known = data;
         return 0;
     }
 
